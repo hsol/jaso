@@ -314,7 +314,12 @@ def normalize_path(path: str) -> bool:
         return False
 
     normalized_path = os.path.join(directory, normalized_name)
-    os.rename(path, normalized_path)
+    # 원드라이브 같은 클라우드 앱은 NFD -> NFC 처럼 정규화만 다른 rename 을 같은 이름으로 보고
+    # 클라우드에 올리지 않는다(2026-12-17 실측: 맥은 NFC, 윈도우는 자소분리). 다른 이름을 한 번 거쳐
+    # 진짜 이름 변경으로 보이게 한다.
+    temporary_path = normalized_path + '.jaso-tmp'
+    os.rename(path, temporary_path)
+    os.rename(temporary_path, normalized_path)
     # HFS+ 처럼 이름을 NFD 로 강제하는 볼륨에서는 rename 이 성공해도 저장된 이름이 NFD 로 남는다.
     # 그대로 두면 rename -> 이벤트 -> rename 이 초당 150회쯤 돌며 바꾼 건수로 잡힌다
     # (2026-10-27 HFS+ 디스크 이미지 실측, GA 하루 977만 건 급증의 원인). 바뀌지 않았으면 실패로 올려
@@ -323,6 +328,51 @@ def normalize_path(path: str) -> bool:
     if stored is None or os.path.basename(stored) != normalized_name:
         raise NFDForcedError(f'이 볼륨은 파일명을 NFD 로 강제합니다(HFS+ 등): {path}')
     return True
+
+
+def has_hangul(name: str) -> bool:
+    return any('\uac00' <= c <= '\ud7a3' or '\u1100' <= c <= '\u11ff' for c in name)
+
+
+def reupload_by_depth(root: str, wait: float = 25) -> int:
+    # 맥 디스크는 이미 NFC인데 원드라이브 서버에는 NFD로 남은 이름을 다시 올린다. 맥에서는 어떤 게
+    # 서버에서 깨졌는지 알 수 없어서(2026-12-17 실측) 한글 이름을 전부 임시 이름으로 왕복시킨다.
+    # 한 깊이씩, 단계마다 기다린다: 부모와 자식을 한꺼번에 왕복시키면 원드라이브가 자식 변경을 놓쳤고
+    # (조직 603개 중 486개 미반영), 한 층씩 20초 이상 두면 윈도우까지 반영됐다(같은 날 윈도우에서 확인).
+    # ponytail: 누를 때마다 한글 이름 전부를 다시 올린다. 비싸지면 올린 경로를 기록해 건너뛸 것.
+    done = 0
+    level = [root]
+    while level:
+        targets, next_level = [], []
+        for directory in level:
+            try:
+                entries = list(os.scandir(directory))
+            except OSError:
+                continue
+            for entry in entries:
+                if entry.name.startswith('.'):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    next_level.append(entry.path)
+                if has_hangul(entry.name):
+                    targets.append(entry.path)
+        moved = []
+        for path in targets:
+            try:
+                os.rename(path, path + '.jaso-tmp')
+                moved.append(path)
+            except OSError as e:
+                print('다시 올리기 실패(건너뜀):', path, e)
+        if moved:
+            time.sleep(wait)
+            for path in moved:
+                directory, name = os.path.split(path)
+                os.rename(path + '.jaso-tmp', os.path.join(directory, unicodedata.normalize('NFC', name)))
+                done += 1
+            time.sleep(wait)
+        # 되돌린 이름은 NFC라 다음 층 경로도 NFC로 맞춘다
+        level = [os.path.join(os.path.dirname(p), unicodedata.normalize('NFC', os.path.basename(p))) for p in next_level]
+    return done
 
 
 class NFDForcedError(OSError):
@@ -366,7 +416,7 @@ def normalize_quietly(path_type: str, path: str) -> bool:
         return False
 
 
-def normalize_filenames_in_directory(directory):
+def normalize_filenames_in_directory(directory, include_self=True):
     # 주어진 폴더와 그 하위 폴더에 있는 모든 파일의 이름을 NFC로 정규화합니다.
     # 돌려주는 수는 훑은 개수가 아니라 실제로 이름을 바꾼 개수다.
     renamed_count = 0
@@ -374,8 +424,11 @@ def normalize_filenames_in_directory(directory):
     # 모든 경로를 먼저 수집하여 상위 폴더 변경의 영향을 받지 않도록 함
     all_paths = []
 
-    # 일단 선택된 폴더부터 정규화 (실패해도 하위 순회는 계속한다)
-    normalize_quietly('dir', directory)
+    # 일단 선택된 폴더부터 정규화 (실패해도 하위 순회는 계속한다).
+    # 감시 폴더 자신은 건드리지 않는다 — OneDrive-개인 같은 CloudStorage 루트는 rename 이 늘 막혀
+    # '건너뛴 항목 1개'로만 보였고, 바꿔봤자 저장된 감시 경로와 어긋난다(is_strictly_inside 와 같은 규칙).
+    if include_self:
+        normalize_quietly('dir', directory)
 
     # 깊이 우선으로 모든 경로를 수집 (가장 깊은 것부터 처리)
     for root, dirs, files in os.walk(directory, topdown=False):
@@ -631,7 +684,7 @@ class JasoRumpsApp(rumps.App):
                 if not os.path.isdir(directory):
                     lines.append(f"{folder_name}: 폴더를 찾을 수 없음")
                     continue
-                count = normalize_filenames_in_directory(directory)
+                count = normalize_filenames_in_directory(directory, include_self=False)
                 renamed += count
                 lines.append(f"{folder_name}: {count}개")
 
@@ -640,8 +693,21 @@ class JasoRumpsApp(rumps.App):
 
             failed_note = f"\n건너뛴 항목: {len(_failed_paths)}개 (권한 등으로 이름 변경 실패)" if _failed_paths else ""
             alert("변환 완료!\n\n" + "\n".join(lines) + f"{failed_note}\n\n모든 파일과 폴더명이 NFD에서 NFC로 변환되었습니다.", icon_path=self.icon_path)
+
+            # 원드라이브는 맥의 NFC 변경을 서버에 안 올린 이름이 남아 있을 수 있다 — 뒤에서 한 층씩 다시 올린다.
+            # 구글 공유 드라이브는 반영이 정상이었고, 5만 개를 다시 바꾸면 팀 활동 기록이 뒤덮여서 뺀다.
+            onedrive = [d for d in self.watched_directories if '/CloudStorage/OneDrive' in d]
+            if onedrive:
+                threading.Thread(target=self._reupload, args=(onedrive,), daemon=True).start()
         except Exception as e:
             report_error(e, self.icon_path)
+
+    def _reupload(self, directories):
+        for directory in directories:
+            count = reupload_by_depth(directory)
+            print(f'다시 올리기 완료: {directory} {count}개')
+            rumps.notification("자소", "원드라이브 이름 다시 올리기 완료",
+                               f"{os.path.basename(directory)}: {count}개")
 
     @rumps.events.before_start
     def _restore_state(self):
